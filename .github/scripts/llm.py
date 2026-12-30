@@ -26,7 +26,15 @@ MAX_CHARS = 60000   # protects free-tier limits
 RETRIES = 4
 
 
-def ask(messages, model, temperature=0.0):
+class LLMError(Exception):
+    """The service gave no usable reply. 'temporary' is True if trying again may help."""
+
+    def __init__(self, message, temporary=False):
+        super().__init__(message)
+        self.temporary = temporary
+
+
+def ask(messages, model, temperature=0.0, retries=RETRIES):
     base_url = os.environ.get("AI_BASE_URL", "").rstrip("/")
     if not base_url or not model:
         sys.exit("ERROR: set AI_BASE_URL and AI_MODEL (see section 4.1 of the lab).")
@@ -35,24 +43,25 @@ def ask(messages, model, temperature=0.0):
         headers["Authorization"] = "Bearer " + os.environ["AI_API_KEY"]
     body = json.dumps({"model": model, "messages": messages, "temperature": temperature}).encode()
 
-    for attempt in range(1, RETRIES + 1):
+    for attempt in range(1, retries + 1):
         request = urllib.request.Request(base_url + "/chat/completions", data=body, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=600) as response:
                 reply = json.load(response)["choices"][0]["message"].get("content")
             if not reply:
-                sys.exit("ERROR: the model returned an empty reply.")
+                raise LLMError("the model returned an empty reply.", temporary=True)
             return reply
         except urllib.error.HTTPError as err:
             detail = err.read().decode(errors="replace")[:300]
-            if (err.code == 429 or err.code >= 500) and attempt < RETRIES:
+            temporary = err.code == 429 or err.code >= 500
+            if temporary and attempt < retries:
                 wait = 15 * attempt
-                print(f"HTTP {err.code}, retrying in {wait}s", file=sys.stderr)
+                print(f"HTTP {err.code}, retrying in {wait}s", file=sys.stderr, flush=True)
                 time.sleep(wait)
                 continue
-            sys.exit(f"ERROR: HTTP {err.code} from the LLM service: {detail}")
+            raise LLMError(f"HTTP {err.code} from the LLM service: {detail}", temporary)
         except (urllib.error.URLError, TimeoutError) as err:
-            sys.exit(f"ERROR: cannot reach the LLM service: {err}")
+            raise LLMError(f"cannot reach the LLM service: {err}", temporary=True)
 
 
 def review(path, system_prompt):
@@ -81,14 +90,25 @@ def evaluate(path, models):
     with open(path, encoding="utf-8") as f:
         prompt = yaml.safe_load(f)
     temperature = prompt.get("modelParameters", {}).get("temperature", 0.0)
-    passed = total = 0
+    passed = total = errors = 0
     replies = []
-    print(f"## Prompt evaluation: {prompt['name']}\n\n| Model | Test case | Evaluator | Result |\n|---|---|---|---|")
+    print(f"## Prompt evaluation: {prompt['name']}\n\n| Model | Test case | Evaluator | Result |\n|---|---|---|---|", flush=True)
     for model in models:
+        failure = None   # set when this model could not answer a test case
         for number, case in enumerate(prompt["testData"], 1):
             messages = [{"role": m["role"], "content": fill(m["content"], case)} for m in prompt["messages"]]
-            reply = ask(messages, model, temperature)
             name = case.get("name", f"Case {number}")
+            try:
+                if failure and not failure.temporary:
+                    raise failure   # e.g. a wrong key or model name: asking again will not help
+                # After one temporary failure, try the other cases only once to save time.
+                reply = ask(messages, model, temperature, retries=1 if failure else RETRIES)
+            except LLMError as err:
+                failure = err
+                errors += 1
+                print(f"| {model} | {name} | No reply from the model | ERROR |", flush=True)
+                replies.append(f"### {model}: {name}\n\nERROR: {err}\n")
+                continue
             for evaluator in prompt["evaluators"]:
                 if evaluator.get("type") != "regex":
                     sys.exit(f"ERROR: evaluator type {evaluator.get('type')!r} is not supported.")
@@ -97,13 +117,15 @@ def evaluate(path, models):
                 passed += ok
                 print(f"| {model} | {name} | {evaluator['name']} | {'PASS' if ok else 'FAIL'} |", flush=True)
             replies.append(f"### {model}: {name}\n\n{reply}\n")
-    print(f"\n**{passed} of {total} checks passed.**\n\n" + "\n".join(replies))
-    if passed < total:
+    print(f"\n**{passed} of {total} checks passed.**\n")
+    if errors:
+        print(f"**INCOMPLETE: {errors} test case(s) got no reply.** Run them again before you compare results.\n")
+    print("\n".join(replies))
+    if errors or passed < total:
         sys.exit(1)
 
 
-if __name__ == "__main__":
-    args = sys.argv[1:]
+def main(args):
     if len(args) == 3 and args[0] == "review":
         review(args[1], args[2])
     elif len(args) in (2, 3) and args[0] == "eval":
@@ -112,3 +134,10 @@ if __name__ == "__main__":
         evaluate(args[1], chosen)
     else:
         sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except LLMError as err:
+        sys.exit(f"ERROR: {err}")
