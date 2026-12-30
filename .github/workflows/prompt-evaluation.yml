@@ -1,0 +1,56 @@
+name: LLM Prompt Evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Models to compare, separated by commas (empty = AI_MODEL)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate-prompt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+      AI_MODEL: ${{ vars.AI_MODEL }}
+      OLLAMA_IMAGE: ollama/ollama:0.17.7
+      OLLAMA_MODEL: qwen2.5-coder:3b
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install YAML parser
+        run: pip install pyyaml==6.0.2
+
+      - name: Start a local model (only if no hosted LLM is configured)
+        if: vars.AI_BASE_URL == ''
+        run: |
+          docker run -d --name ollama -p 11434:11434 "$OLLAMA_IMAGE"
+          for _ in $(seq 1 30); do
+            curl -sf http://localhost:11434/api/tags > /dev/null && break
+            sleep 2
+          done
+          docker exec ollama ollama pull "$OLLAMA_MODEL"
+          echo "AI_BASE_URL=http://localhost:11434/v1" >> "$GITHUB_ENV"
+          echo "AI_MODEL=$OLLAMA_MODEL" >> "$GITHUB_ENV"
+
+      - name: Run the prompt against its test data
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          MODELS: ${{ inputs.models }}
+        run: |
+          set -o pipefail
+          python3 .github/scripts/llm.py eval .github/prompts/code-auditor.prompt.yml "$MODELS" \
+            | tee -a "$GITHUB_STEP_SUMMARY"

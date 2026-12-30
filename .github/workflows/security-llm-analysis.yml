@@ -1,0 +1,64 @@
+name: LLM Security Analysis
+
+on:
+  push:
+    branches:
+      - test-llm
+    paths:
+      - "**/*.js"
+      - "**/*.ts"
+      - "**/*.html"
+
+permissions:
+  contents: read
+
+jobs:
+  analyze-code:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      # Settings > Secrets and variables > Actions > Variables.
+      # If AI_BASE_URL is not set, a small open model runs on the runner with Ollama.
+      AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+      AI_MODEL: ${{ vars.AI_MODEL }}
+      OLLAMA_IMAGE: ollama/ollama:0.17.7
+      OLLAMA_MODEL: qwen2.5-coder:3b
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # Need full history for diff
+
+      - name: Extract modified code
+        run: |
+          # The diff stays in a file. It is untrusted input, so it is never
+          # passed through workflow expressions or printed to the log.
+          git diff origin/master...HEAD -- '*.js' '*.ts' '*.html' > diff.txt
+          echo "Diff size: $(wc -l < diff.txt) lines"
+
+      - name: Start a local model (only if no hosted LLM is configured)
+        if: vars.AI_BASE_URL == ''
+        run: |
+          docker run -d --name ollama -p 11434:11434 "$OLLAMA_IMAGE"
+          for _ in $(seq 1 30); do
+            curl -sf http://localhost:11434/api/tags > /dev/null && break
+            sleep 2
+          done
+          docker exec ollama ollama pull "$OLLAMA_MODEL"
+          echo "AI_BASE_URL=http://localhost:11434/v1" >> "$GITHUB_ENV"
+          echo "AI_MODEL=$OLLAMA_MODEL" >> "$GITHUB_ENV"
+
+      - name: Use LLM to check for code vulnerabilities
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+        run: |
+          # Generate a summary using the model by reading from file
+          python3 .github/scripts/llm.py review diff.txt \
+            "You are an application security expert. Identify vulnerabilities in all code, including dead code, test-only code, and any code snippets that might be unsafe if re-enabled. Explain why each issue is a risk and propose remediation steps." > review.md
+
+      - name: Show LLM analysis
+        run: |
+          cat review.md
+          cat review.md >> "$GITHUB_STEP_SUMMARY"

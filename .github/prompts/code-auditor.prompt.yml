@@ -1,0 +1,40 @@
+name: Code Auditor
+description: Checks code block for security vulnerabilities
+modelParameters:
+  temperature: 0.0
+messages:
+  - role: system
+    content: |
+      You are an application security expert. You will be given a code snippet from a web application. Identify any security vulnerabilities (injection, authentication, authorization, business logic, crypto misuse) and provide:
+      1. Type of vulnerability
+      2. Severity (Low / Medium / High / Critical)
+      3. Affected code lines
+      4. Recommendation to fix the issue
+  - role: user
+    content: |
+      Here is the code snippet:
+      {{code_block}}
+testData:
+  - name: SQL injection
+    code_block: |
+      const vulnerableQuery = `
+        SELECT * FROM Products
+        WHERE name LIKE '%${criteria}%'
+      `;
+      models.sequelize.query(vulnerableQuery);
+    expected: (?i)sql injection
+  - name: Hardcoded secret
+    code_block: |
+      const jwt = require('jsonwebtoken');
+      const token = jwt.sign({ id: user.id }, 'my-secret-key-123');
+    expected: (?i)hard-?\s?coded
+  - name: Safe code (should not be flagged)
+    code_block: |
+      function add (a, b) {
+        return a + b;
+      }
+    expected: (?i)\b(no|not|any)\b[^.]{0,60}vulnerabilit
+evaluators:
+  - name: Reply should match the expected pattern
+    type: regex
+    pattern: "{{expected}}"
